@@ -53,23 +53,38 @@ def reward_to_go(r, gamma=1.0):           # G_t = sum_{k>=t} gamma^(k-t) r_k: ac
     return G
 
 
+class EMABaseline:                         # b_t: running mean of G_t, independent of the current action -> unbiased
+    def __init__(self, decay=0.9):
+        self.decay, self.b = decay, None
+
+    def __call__(self, G):                  # returns advantages A_t = G_t - b_t, then updates b
+        mean = G.mean(0)
+        b = mean if self.b is None else self.b
+        self.b = mean if self.b is None else self.decay * self.b + (1 - self.decay) * mean
+        return G - b
+
+
 def reinforce_loss(logp, weights):          # surrogate whose gradient is the policy gradient
     return -(logp * weights.detach()).sum(1).mean()
 
 
-def train(steps=200, B=32, lr=2e-3, seed=0, rtg=True, gamma=1.0):
+def train(steps=200, B=32, lr=2e-3, seed=0, rtg=True, gamma=1.0, baseline=True, whiten=False, verbose=True):
     torch.manual_seed(seed)
     pol = Policy()
     opt = torch.optim.Adam(pol.parameters(), lr=lr)
-    hist = []
+    base, hist = EMABaseline(), []
     for step in range(steps):
         x = rollout(pol, B)
         r = step_rewards(x[:, 1:])
-        G = reward_to_go(r, gamma) if rtg else episode_returns(r)
-        loss = reinforce_loss(log_probs(pol, x), G)
+        A = reward_to_go(r, gamma) if rtg else episode_returns(r)
+        if baseline:
+            A = base(A)
+        if whiten:
+            A = (A - A.mean()) / (A.std() + 1e-8)
+        loss = reinforce_loss(log_probs(pol, x), A)
         opt.zero_grad(); loss.backward(); opt.step()
         hist.append(r.sum(1).mean().item())
-        if step % 50 == 0 or step == steps - 1:
+        if verbose and (step % 50 == 0 or step == steps - 1):
             print(f"step {step:3d}  mean return {hist[-1]:+.2f}")
     return pol, hist
 
@@ -80,3 +95,11 @@ if __name__ == "__main__":
           [round(g, 3) for g in reward_to_go(r, 0.9)[0].tolist()])
     pol, hist = train()
     print("greedy-ish sample", rollout(pol, 4)[:, 1:].tolist())
+
+    # Ablation: mean return over the first 40 updates (learning speed), averaged over seeds.
+    for name, kw in [("vanilla", dict(rtg=False, baseline=False)),
+                     ("reward-to-go", dict(baseline=False)),
+                     ("rtg + baseline", dict()),
+                     ("rtg + baseline + whiten", dict(whiten=True))]:
+        early = sum(sum(train(steps=40, seed=s, verbose=False, **kw)[1]) / 40 for s in range(3)) / 3
+        print(f"{name:24s} early mean return {early:+.2f}")
