@@ -40,9 +40,30 @@ def log_probs(policy, x):                   # log pi(a_t | s_t) for every sample
     return F.log_softmax(policy(x[:, :-1]), -1).gather(-1, x[:, 1:, None]).squeeze(-1)
 
 
-if __name__ == "__main__":
+def episode_returns(r):                    # vanilla: every action is credited with the full return
+    return r.sum(1, keepdim=True).expand_as(r)
+
+
+def reinforce_loss(logp, weights):          # surrogate whose gradient is the policy gradient
+    return -(logp * weights.detach()).sum(1).mean()
+
+
+def train(steps=200, B=32, lr=2e-3, seed=0):
+    torch.manual_seed(seed)
     pol = Policy()
-    x = rollout(pol, 4)
-    print("sample episodes\n", x[:, 1:])
-    print("returns", step_rewards(x[:, 1:]).sum(1).tolist())
-    print("log-probs shape", tuple(log_probs(pol, x).shape))
+    opt = torch.optim.Adam(pol.parameters(), lr=lr)
+    hist = []
+    for step in range(steps):
+        x = rollout(pol, B)
+        r = step_rewards(x[:, 1:])
+        loss = reinforce_loss(log_probs(pol, x), episode_returns(r))
+        opt.zero_grad(); loss.backward(); opt.step()
+        hist.append(r.sum(1).mean().item())
+        if step % 50 == 0 or step == steps - 1:
+            print(f"step {step:3d}  mean return {hist[-1]:+.2f}")
+    return pol, hist
+
+
+if __name__ == "__main__":
+    pol, hist = train()
+    print("greedy-ish sample", rollout(pol, 4)[:, 1:].tolist())
